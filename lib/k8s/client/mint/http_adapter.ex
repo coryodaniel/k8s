@@ -491,6 +491,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
     state =
       responses
       |> Enum.map(&Request.map_response/1)
+      |> Enum.flat_map(&end_on_error(state, &1))
       |> Enum.reduce(state, fn {mapped_response, request_ref}, state ->
         {_, state} =
           get_and_update_in(
@@ -503,6 +504,19 @@ defmodule K8s.Client.Mint.HTTPAdapter do
 
     {:noreply, state}
   end
+
+  # An error is the last thing the server says about a HTTP request: no
+  # `:done` follows it. Without one the caller would wait for a next part
+  # that never comes.
+  @spec end_on_error(t(), {term(), reference()}) :: [{term(), reference()}]
+  defp end_on_error(state, {{:error, _error}, request_ref} = response) do
+    case state.requests[request_ref] do
+      %Request{websocket: nil} -> [response, {:done, request_ref}]
+      _websocket_or_gone -> [response]
+    end
+  end
+
+  defp end_on_error(_state, response), do: [response]
 
   @spec shutdown_if_closed(t()) :: {:noreply, t()} | {:stop, {:shutdown, :closed}, t()}
   defp shutdown_if_closed(state) do

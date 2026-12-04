@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `K8s.Client.MintHTTPProvider` - Return `{:error, %K8s.Client.HTTPError{}}` instead of exiting the calling process when the connection is closed before the response is complete.
+- `K8s.Client.Mint.HTTPAdapter` - End a request when the server answers it with an error, such as a `HTTP/2` stream reset. The caller waited without limit for a next response part.
 - `K8s.Client.Mint.ConnectionRegistry` - Return `{:error, %K8s.Client.HTTPError{}}` instead of exiting the calling process when the connection pool has stopped.
 
 <!--------------------- Don't add new entries after this line --------------------->

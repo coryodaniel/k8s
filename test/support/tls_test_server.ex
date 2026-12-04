@@ -46,9 +46,12 @@ defmodule K8s.Test.TLSTestServer do
     accept(listen, behaviour)
   end
 
-  # A throwaway certificate chain; clients connect with `verify: :verify_none`.
+  @doc """
+  A throwaway certificate and key as `:ssl` options. Clients connect with
+  `verify: :verify_none`.
+  """
   @spec identity() :: keyword()
-  defp identity do
+  def identity do
     key = [key: {:namedCurve, :secp256r1}, digest: :sha256]
     chain = %{root: key, intermediates: [], peer: key}
 

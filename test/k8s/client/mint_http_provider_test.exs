@@ -4,6 +4,7 @@ defmodule K8s.Client.MintHTTPProviderTest do
 
   alias K8s.Client.HTTPError
   alias K8s.Client.MintHTTPProvider, as: MUT
+  alias K8s.Test.HTTP2TestServer
   alias K8s.Test.TLSTestServer
 
   @moduletag capture_log: true
@@ -130,5 +131,69 @@ defmodule K8s.Client.MintHTTPProviderTest do
 
       assert [{:error, %HTTPError{}}, :done] = Enum.to_list(stream)
     end
+  end
+
+  describe "over HTTP/2" do
+    setup do
+      server = start_supervised!({Bandit, HTTP2TestServer.options(self())}, id: :http2_server)
+      port = HTTP2TestServer.port(server)
+
+      {:ok, server: server, port: port}
+    end
+
+    test "all requests share one connection", %{port: port} do
+      assert {:ok, %{"ok" => "true"}} = h2_request(port, "/respond")
+      assert {:singleton, adapter} = registered(port)
+      assert {:ok, %{"ok" => "true"}} = h2_request(port, "/respond")
+      assert {:singleton, ^adapter} = registered(port)
+    end
+
+    test "a timed out request is cancelled and the connection stays open", %{port: port} do
+      assert {:ok, %{"ok" => "true"}} = h2_request(port, "/respond")
+      {:singleton, adapter} = registered(port)
+
+      {micros, result} = :timer.tc(fn -> h2_request(port, "/silent", recv_timeout: 200) end)
+
+      assert {:error, %HTTPError{message: message}} = result
+      assert message =~ "200ms"
+      assert micros < 2_000_000
+      assert_received {:request, "/silent"}
+
+      assert {:ok, %{"ok" => "true"}} = h2_request(port, "/respond")
+      assert {:singleton, ^adapter} = registered(port)
+      assert :sys.get_state(adapter).requests == %{}
+    end
+
+    test "returns an error when the server resets the request", %{port: port} do
+      task = Task.async(fn -> h2_request(port, "/reset") end)
+
+      assert {:ok, {:error, %HTTPError{}}} = Task.yield(task, 2_000) || Task.shutdown(task)
+    end
+
+    test "returns an error when the server shuts down while a request waits", %{port: port} do
+      task = Task.async(fn -> h2_request(port, "/silent") end)
+      assert_receive {:request, "/silent"}, 2_000
+
+      stop_supervised!(:http2_server)
+
+      assert {:ok, {:error, %HTTPError{}}} = Task.yield(task, 5_000) || Task.shutdown(task)
+    end
+  end
+
+  @spec h2_request(:inet.port_number(), binary(), keyword()) :: K8s.Client.Provider.response_t()
+  defp h2_request(port, path, http_opts \\ []) do
+    uri = URI.parse("https://localhost:#{port}#{path}")
+    MUT.request(:get, uri, nil, [], Keyword.merge([ssl: @ssl], http_opts))
+  end
+
+  # The registry's entry for the connection to the local server on `port`.
+  @spec registered(:inet.port_number()) :: {:singleton | :adapter_pool, pid()} | nil
+  defp registered(port) do
+    {adapters, _refs} = :sys.get_state(K8s.Client.Mint.ConnectionRegistry)
+
+    Enum.find_value(adapters, fn
+      {{:https, "localhost", ^port, _opts}, entry} -> entry
+      _other -> nil
+    end)
   end
 end
