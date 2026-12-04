@@ -5,6 +5,7 @@ defmodule K8s.Client.MintHTTPProviderTest do
   alias K8s.Client.HTTPError
   alias K8s.Client.MintHTTPProvider, as: MUT
   alias K8s.Test.HTTP2TestServer
+  alias K8s.Test.TCPRelay
   alias K8s.Test.TLSTestServer
 
   @moduletag capture_log: true
@@ -177,6 +178,75 @@ defmodule K8s.Client.MintHTTPProviderTest do
       stop_supervised!(:http2_server)
 
       assert {:ok, {:error, %HTTPError{}}} = Task.yield(task, 5_000) || Task.shutdown(task)
+    end
+  end
+
+  describe "pings on a HTTP/2 connection" do
+    setup do
+      server = start_supervised!({Bandit, HTTP2TestServer.options(self())}, id: :http2_server)
+      {relay, port} = TCPRelay.start(HTTP2TestServer.port(server))
+
+      {:ok, relay: relay, port: port}
+    end
+
+    test "a connection that stops answering is closed and its request fails", context do
+      put_config(:ping_interval, 100)
+      put_config(:ping_timeout, 100)
+
+      task = Task.async(fn -> h2_request(context.port, "/silent") end)
+      assert_receive {:request, "/silent"}, 2_000
+      {:singleton, adapter} = registered(context.port)
+      monitor = Process.monitor(adapter)
+
+      TCPRelay.go_silent(context.relay)
+
+      assert {:ok, {:error, %HTTPError{}}} = Task.yield(task, 2_000) || Task.shutdown(task)
+      assert_receive {:DOWN, ^monitor, :process, ^adapter, {:shutdown, :ping_timeout}}, 2_000
+    end
+
+    test "a stream on a connection that stops answering ends with an error", context do
+      put_config(:ping_interval, 100)
+      put_config(:ping_timeout, 100)
+
+      task =
+        Task.async(fn ->
+          uri = URI.parse("https://localhost:#{context.port}/silent")
+          {:ok, stream} = MUT.stream(:get, uri, nil, [], ssl: @ssl)
+          Enum.to_list(stream)
+        end)
+
+      assert_receive {:request, "/silent"}, 2_000
+      TCPRelay.go_silent(context.relay)
+
+      assert {:ok, parts} = Task.yield(task, 2_000) || Task.shutdown(task)
+      assert Enum.any?(parts, &match?({:error, _}, &1))
+      assert List.last(parts) == :done
+    end
+
+    test "a connection that answers is left open", context do
+      put_config(:ping_interval, 50)
+      put_config(:ping_timeout, 100)
+
+      assert {:ok, %{"ok" => "true"}} = h2_request(context.port, "/respond")
+      {:singleton, adapter} = registered(context.port)
+      monitor = Process.monitor(adapter)
+
+      # Several pings are sent and answered in this time.
+      refute_receive {:DOWN, ^monitor, :process, ^adapter, _reason}, 500
+
+      assert {:ok, %{"ok" => "true"}} = h2_request(context.port, "/respond")
+      assert {:singleton, ^adapter} = registered(context.port)
+    end
+
+    test "a connection is not pinged when pings are switched off", context do
+      put_config(:ping_interval, false)
+
+      task = Task.async(fn -> h2_request(context.port, "/silent") end)
+      assert_receive {:request, "/silent"}, 2_000
+      TCPRelay.go_silent(context.relay)
+
+      assert Task.yield(task, 500) == nil
+      Task.shutdown(task, :brutal_kill)
     end
   end
 

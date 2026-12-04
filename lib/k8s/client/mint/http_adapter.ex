@@ -33,7 +33,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   require Logger
   require Mint.HTTP
 
-  # healthcheck frequency in seconds
+  # healthcheck frequency in seconds, when pings are switched off
   @healthcheck_freq 30
 
   @type connection_args_t ::
@@ -44,13 +44,15 @@ defmodule K8s.Client.Mint.HTTPAdapter do
 
   - `:conn` - The current state of the `Mint` connection.
   - `:requests` - The opened requests over this connection (Only `HTTP/2` connections will hold multiple entries in this field.)
+  - `:ping` - The reference of the `HTTP/2` ping the server has not answered yet.
   """
   @type t :: %__MODULE__{
           conn: Mint.HTTP.t(),
-          requests: %{reference() => Request.t()}
+          requests: %{reference() => Request.t()},
+          ping: reference() | nil
         }
 
-  defstruct [:conn, requests: %{}]
+  defstruct [:conn, :ping, requests: %{}]
 
   @doc """
   Opens a connection to Kubernetes, defined by `uri` and `opts`,
@@ -187,7 +189,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   def init({scheme, host, port, opts}) do
     case Mint.HTTP.connect(scheme, host, port, opts) do
       {:ok, conn} ->
-        Process.send_after(self(), :healthcheck, @healthcheck_freq * 1_000)
+        schedule_healthcheck()
         state = %__MODULE__{conn: conn}
         {:ok, state}
 
@@ -313,6 +315,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
       when Mint.HTTP.is_connection_message(conn, message) do
     with {:ok, conn, responses} <- Mint.WebSocket.stream(state.conn, message),
          {:ok, state} <- stream_pending_request_bodies(struct!(state, conn: conn)) do
+      {state, responses} = take_pongs(state, responses)
       process_responses_or_frames(state, responses)
     else
       {:error, conn, %Mint.TransportError{reason: :closed}, []} ->
@@ -329,7 +332,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
           library: :k8s
         )
 
-        struct!(state, conn: conn)
+        {:noreply, struct!(state, conn: conn)}
 
       {:error, conn, error, responses} ->
         Logger.warning(
@@ -340,9 +343,8 @@ defmodule K8s.Client.Mint.HTTPAdapter do
           library: :k8s
         )
 
-        state
-        |> struct!(conn: conn)
-        |> process_responses_or_frames(responses)
+        {state, responses} = take_pongs(struct!(state, conn: conn), responses)
+        process_responses_or_frames(state, responses)
     end
   end
 
@@ -381,11 +383,13 @@ defmodule K8s.Client.Mint.HTTPAdapter do
 
   # This is called regularly to check whether the connection is still open. If
   # it's not open, and all buffers are emptied, this process is considered
-  # garbage and is stopped.
+  # garbage and is stopped. An open `HTTP/2` connection is sent a ping: a
+  # connection can die without the socket being closed, and only a missing
+  # reply shows it.
   def handle_info(:healthcheck, state) do
     if Mint.HTTP.open?(state.conn, :read) or any_non_empty_buffers?(state) do
-      Process.send_after(self(), :healthcheck, @healthcheck_freq * 1000)
-      {:noreply, state}
+      schedule_healthcheck()
+      ping(state)
     else
       Logger.warning(
         log_prefix("Connection closed for reading and writing - stopping this process."),
@@ -395,6 +399,21 @@ defmodule K8s.Client.Mint.HTTPAdapter do
       {:stop, {:shutdown, :closed}, state}
     end
   end
+
+  def handle_info({:ping_timeout, ping}, %__MODULE__{ping: ping} = state) do
+    Logger.warning(
+      log_prefix(
+        "No reply to a ping within #{K8s.default_ping_timeout()}ms. " <>
+          "The connection is considered dead - stopping this process."
+      ),
+      library: :k8s
+    )
+
+    {:stop, {:shutdown, :ping_timeout}, state}
+  end
+
+  # The ping was answered in time.
+  def handle_info({:ping_timeout, _answered}, state), do: {:noreply, state}
 
   @impl true
   def terminate(reason, state) do
@@ -420,6 +439,42 @@ defmodule K8s.Client.Mint.HTTPAdapter do
     )
 
     :ok
+  end
+
+  @spec schedule_healthcheck() :: reference()
+  defp schedule_healthcheck do
+    interval = K8s.default_ping_interval() || @healthcheck_freq * 1_000
+    Process.send_after(self(), :healthcheck, interval)
+  end
+
+  # Sends a ping unless pings are switched off, one is still unanswered or
+  # the connection cannot be written to (`HTTP/1`, or a `HTTP/2` connection
+  # the server is closing).
+  @spec ping(t()) :: {:noreply, t()} | {:stop, {:shutdown, :closed}, t()}
+  defp ping(%__MODULE__{conn: %Mint.HTTP2{} = conn, ping: nil} = state) do
+    if K8s.default_ping_interval() && Mint.HTTP.open?(conn, :write) do
+      case Mint.HTTP2.ping(conn) do
+        {:ok, conn, ping} ->
+          Process.send_after(self(), {:ping_timeout, ping}, K8s.default_ping_timeout())
+          {:noreply, struct!(state, conn: conn, ping: ping)}
+
+        {:error, conn, _error} ->
+          shutdown_if_closed(struct!(state, conn: conn))
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  defp ping(state), do: {:noreply, state}
+
+  # Ping replies belong to the connection, not to a request.
+  @spec take_pongs(t(), [Mint.Types.response()]) :: {t(), [Mint.Types.response()]}
+  defp take_pongs(state, responses) do
+    {pongs, responses} = Enum.split_with(responses, &match?({:pong, _ref}, &1))
+    answered? = Enum.any?(pongs, &(elem(&1, 1) == state.ping))
+
+    {if(answered?, do: struct!(state, ping: nil), else: state), responses}
   end
 
   @spec stream_pending_request_bodies(t()) ::
