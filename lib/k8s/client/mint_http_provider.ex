@@ -13,6 +13,8 @@ defmodule K8s.Client.MintHTTPProvider do
 
   @impl true
   def request(method, uri, body, headers, http_opts) do
+    http_opts = Keyword.put_new(http_opts, :recv_timeout, K8s.default_recv_timeout())
+
     with {:ok, stream} <- stream(method, uri, body, headers, http_opts) do
       response =
         stream
@@ -31,6 +33,8 @@ defmodule K8s.Client.MintHTTPProvider do
 
   @impl true
   def stream(method, uri, body, headers, http_opts) do
+    recv_timeout = Keyword.get(http_opts, :recv_timeout, :infinity)
+
     case do_stream_to(method, uri, body, headers, http_opts, nil) do
       {:ok, request_ref, adapter_pid} ->
         stream =
@@ -38,7 +42,7 @@ defmodule K8s.Client.MintHTTPProvider do
             fn -> :pending end,
             fn
               :pending ->
-                parts = HTTPAdapter.recv(adapter_pid, request_ref)
+                parts = HTTPAdapter.recv(adapter_pid, request_ref, recv_timeout)
                 # credo:disable-for-next-line
                 next_state = if :done in parts, do: :done, else: :pending
                 {parts, next_state}
@@ -72,7 +76,7 @@ defmodule K8s.Client.MintHTTPProvider do
           stream_to :: pid() | nil
         ) :: {:ok, reference(), pid()} | {:error, HTTPError.t()}
   defp do_stream_to(method, uri, body, headers, http_opts, stream_to) do
-    opts = [transport_opts: Keyword.fetch!(http_opts, :ssl)]
+    opts = [transport_opts: transport_opts(http_opts)]
     method = String.upcase("#{method}")
     headers = Enum.map(headers, fn {header, value} -> {"#{header}", "#{value}"} end)
     path = uri_to_path(uri)
@@ -158,7 +162,7 @@ defmodule K8s.Client.MintHTTPProvider do
           stream_to :: pid() | nil
         ) :: {:ok, reference(), pid()} | {:error, HTTPError.t()}
   defp do_websocket_stream_to(uri, headers, http_opts, stream_to) do
-    opts = [transport_opts: Keyword.fetch!(http_opts, :ssl), protocols: [:http1]]
+    opts = [transport_opts: transport_opts(http_opts), protocols: [:http1]]
     path = uri_to_path(uri)
     headers = Enum.map(headers, fn {header, value} -> {"#{header}", "#{value}"} end)
 
@@ -169,7 +173,28 @@ defmodule K8s.Client.MintHTTPProvider do
     end
   end
 
+  # The TLS options of the request, with the configured connect timeout.
+  @spec transport_opts(keyword()) :: keyword()
+  defp transport_opts(http_opts) do
+    ssl_opts = Keyword.fetch!(http_opts, :ssl)
+
+    case K8s.default_connect_timeout() do
+      nil -> ssl_opts
+      timeout -> Keyword.put_new(ssl_opts, :timeout, timeout)
+    end
+  end
+
   @spec process_response(map()) :: K8s.Client.Provider.response_t()
+  defp process_response(%{error: %HTTPError{} = error}), do: {:error, error}
+
+  defp process_response(%{error: reason}) do
+    {:error,
+     HTTPError.new(
+       message: "The connection was closed before the response was complete.",
+       adapter_specific_error: reason
+     )}
+  end
+
   defp process_response(%{status: status} = response) when status in 400..599 do
     %{data: data, headers: headers, status: status_code} = response
 

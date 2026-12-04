@@ -74,6 +74,13 @@ defmodule K8s.Client.Mint.ConnectionRegistry do
           :exit, {:timeout, _} ->
             {:error,
              HTTPError.new(message: "Failed getting a connection. The connection pool is empty")}
+
+          :exit, reason ->
+            {:error,
+             HTTPError.new(
+               message: "Failed getting a connection. The connection pool has stopped",
+               adapter_specific_error: reason
+             )}
         end
 
       {:error, error} ->

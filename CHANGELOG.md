@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- ### Added | Changed | Deprecated | Removed | Fixed | Security -->
 
+### Added
+
+- `K8s.default_connect_timeout/0` - Limit how long opening a connection to the cluster may take with `config :k8s, connect_timeout: ms`. Unset, the HTTP client's limit applies.
+- `K8s.default_recv_timeout/0` - Limit how long a request waits for the next part of its response with `config :k8s, recv_timeout: ms` or the `:recv_timeout` HTTP option. The request is cancelled and an error returned. Defaults to `:infinity`; streamed responses are only limited when the option is passed.
+- `K8s.Client.Mint.HTTPAdapter.cancel/2` - Cancel a request.
+
+### Fixed
+
+- `K8s.Client.MintHTTPProvider` - Return `{:error, %K8s.Client.HTTPError{}}` instead of exiting the calling process when the connection is closed before the response is complete.
+- `K8s.Client.Mint.ConnectionRegistry` - Return `{:error, %K8s.Client.HTTPError{}}` instead of exiting the calling process when the connection pool has stopped.
+
 <!--------------------- Don't add new entries after this line --------------------->
 
 ## [2.8.0] - 2025-10-11

@@ -97,6 +97,8 @@ defmodule K8s.Client.Mint.HTTPAdapter do
         ) :: {:ok, reference()} | {:error, HTTPError.t()}
   def request(pid, method, path, headers, body, pool, stream_to) do
     GenServer.call(pid, {:request, method, path, headers, body, pool, stream_to})
+  catch
+    :exit, reason -> {:error, connection_stopped(reason)}
   end
 
   @doc """
@@ -126,11 +128,47 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   `websocket_request/5`.
 
   If the buffer is empty, this call blocks until the next response part /
-  frame is received.
+  frame is received, for at most `timeout` milliseconds.
+
+  The call never exits. When no part arrives in time the request is
+  cancelled, and when the process serving the connection has stopped there is
+  nothing left to wait for. Both are returned as the last parts of the
+  response: `[{:error, %K8s.Client.HTTPError{}}, :done]`.
   """
-  @spec recv(GenServer.server(), reference()) :: list()
-  def recv(pid, ref) do
-    GenServer.call(pid, {:recv, ref}, :infinity)
+  @spec recv(GenServer.server(), reference(), timeout()) :: list()
+  def recv(pid, ref, timeout \\ :infinity) do
+    GenServer.call(pid, {:recv, ref}, timeout)
+  catch
+    :exit, {:timeout, _call} ->
+      cancel(pid, ref)
+
+      error =
+        HTTPError.new(
+          message: "No response part received within #{timeout}ms. Request cancelled."
+        )
+
+      [{:error, error}, :done]
+
+    :exit, reason ->
+      [{:error, connection_stopped(reason)}, :done]
+  end
+
+  @doc """
+  Cancels the request specified by `request_ref`. Its buffered response parts
+  are dropped. A `HTTP/1` connection can only give a request up by closing, so
+  its process stops.
+  """
+  @spec cancel(GenServer.server(), reference()) :: :ok
+  def cancel(pid, request_ref) do
+    GenServer.cast(pid, {:cancel, request_ref})
+  end
+
+  @spec connection_stopped(term()) :: HTTPError.t()
+  defp connection_stopped(reason) do
+    HTTPError.new(
+      message: "The connection was closed before the response was complete.",
+      adapter_specific_error: reason
+    )
   end
 
   @doc """
@@ -243,6 +281,21 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   end
 
   @impl true
+  def handle_cast({:cancel, request_ref}, state) do
+    case pop_in(state.requests[request_ref]) do
+      {nil, state} ->
+        {:noreply, state}
+
+      {%Request{} = request, %{conn: %Mint.HTTP2{}} = state} ->
+        Process.demonitor(request.caller_ref, [:flush])
+        {:ok, conn} = Mint.HTTP2.cancel_request(state.conn, request_ref)
+        {:noreply, struct!(state, conn: conn)}
+
+      {%Request{}, state} ->
+        {:stop, :normal, state}
+    end
+  end
+
   def handle_cast({:websocket_send, request_ref, data}, state) do
     request = state.requests[request_ref]
 
