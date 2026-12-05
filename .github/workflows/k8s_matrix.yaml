@@ -36,7 +36,10 @@ jobs:
         id: kind
         run: |
           mise install kind
-          kind create cluster --image kindest/node:${{ matrix.k8s_version }}
+          kind create cluster --image kindest/node:${{ matrix.k8s_version }} --wait 120s
+          # Pods are rejected until the controller manager has created the
+          # default service account, which can lag behind cluster creation.
+          timeout 120 bash -c 'until kubectl -n default get serviceaccount default >/dev/null 2>&1; do sleep 1; done'
 
       - name: Retrieve Build Cache
         uses: actions/cache@v6
