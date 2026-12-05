@@ -3,6 +3,7 @@ defmodule K8s.Client.MintHTTPProviderTest do
   use ExUnit.Case, async: false
 
   alias K8s.Client.HTTPError
+  alias K8s.Client.Mint.ConnectionRegistry
   alias K8s.Client.MintHTTPProvider, as: MUT
   alias K8s.Test.HTTP2TestServer
   alias K8s.Test.TCPRelay
@@ -256,12 +257,10 @@ defmodule K8s.Client.MintHTTPProviderTest do
     MUT.request(:get, uri, nil, [], Keyword.merge([ssl: @ssl], http_opts))
   end
 
-  # The registry's entry for the connection to the local server on `port`.
+  # The current connection to the local server on `port`.
   @spec registered(:inet.port_number()) :: {:singleton | :adapter_pool, pid()} | nil
   defp registered(port) do
-    {adapters, _refs} = :sys.get_state(K8s.Client.Mint.ConnectionRegistry)
-
-    Enum.find_value(adapters, fn
+    Enum.find_value(ConnectionRegistry.connections().current, fn
       {{:https, "localhost", ^port, _opts}, entry} -> entry
       _other -> nil
     end)
