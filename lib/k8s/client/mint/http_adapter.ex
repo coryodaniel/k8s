@@ -33,7 +33,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   require Logger
   require Mint.HTTP
 
-  # healthcheck frequency in seconds
+  # healthcheck frequency in seconds, when pings are switched off
   @healthcheck_freq 30
 
   @type connection_args_t ::
@@ -44,13 +44,17 @@ defmodule K8s.Client.Mint.HTTPAdapter do
 
   - `:conn` - The current state of the `Mint` connection.
   - `:requests` - The opened requests over this connection (Only `HTTP/2` connections will hold multiple entries in this field.)
+  - `:ping` - The reference of the `HTTP/2` ping the server has not answered yet.
+  - `:draining?` - Whether the connection was stood down. It then closes once it carries no requests.
   """
   @type t :: %__MODULE__{
           conn: Mint.HTTP.t(),
-          requests: %{reference() => Request.t()}
+          requests: %{reference() => Request.t()},
+          ping: reference() | nil,
+          draining?: boolean()
         }
 
-  defstruct [:conn, requests: %{}]
+  defstruct [:conn, :ping, requests: %{}, draining?: false]
 
   @doc """
   Opens a connection to Kubernetes, defined by `uri` and `opts`,
@@ -97,6 +101,8 @@ defmodule K8s.Client.Mint.HTTPAdapter do
         ) :: {:ok, reference()} | {:error, HTTPError.t()}
   def request(pid, method, path, headers, body, pool, stream_to) do
     GenServer.call(pid, {:request, method, path, headers, body, pool, stream_to})
+  catch
+    :exit, reason -> {:error, connection_stopped(reason)}
   end
 
   @doc """
@@ -126,11 +132,56 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   `websocket_request/5`.
 
   If the buffer is empty, this call blocks until the next response part /
-  frame is received.
+  frame is received, for at most `timeout` milliseconds.
+
+  The call never exits. When no part arrives in time the request is
+  cancelled, and when the process serving the connection has stopped there is
+  nothing left to wait for. Both are returned as the last parts of the
+  response: `[{:error, %K8s.Client.HTTPError{}}, :done]`.
   """
-  @spec recv(GenServer.server(), reference()) :: list()
-  def recv(pid, ref) do
-    GenServer.call(pid, {:recv, ref}, :infinity)
+  @spec recv(GenServer.server(), reference(), timeout()) :: list()
+  def recv(pid, ref, timeout \\ :infinity) do
+    GenServer.call(pid, {:recv, ref}, timeout)
+  catch
+    :exit, {:timeout, _call} ->
+      cancel(pid, ref)
+
+      error =
+        HTTPError.new(
+          message: "No response part received within #{timeout}ms. Request cancelled."
+        )
+
+      [{:error, error}, :done]
+
+    :exit, reason ->
+      [{:error, connection_stopped(reason)}, :done]
+  end
+
+  @doc """
+  Cancels the request specified by `request_ref`. Its buffered response parts
+  are dropped. A `HTTP/1` connection can only give a request up by closing, so
+  its process stops.
+  """
+  @spec cancel(GenServer.server(), reference()) :: :ok
+  def cancel(pid, request_ref) do
+    GenServer.cast(pid, {:cancel, request_ref})
+  end
+
+  @doc """
+  Tells the connection it was stood down: it is given no new requests. It
+  closes once it carries none, at once if it carries none now.
+  """
+  @spec drain(GenServer.server()) :: :ok
+  def drain(pid) do
+    GenServer.cast(pid, :drain)
+  end
+
+  @spec connection_stopped(term()) :: HTTPError.t()
+  defp connection_stopped(reason) do
+    HTTPError.new(
+      message: "The connection was closed before the response was complete.",
+      adapter_specific_error: reason
+    )
   end
 
   @doc """
@@ -149,7 +200,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   def init({scheme, host, port, opts}) do
     case Mint.HTTP.connect(scheme, host, port, opts) do
       {:ok, conn} ->
-        Process.send_after(self(), :healthcheck, @healthcheck_freq * 1_000)
+        schedule_healthcheck()
         state = %__MODULE__{conn: conn}
         {:ok, state}
 
@@ -243,6 +294,25 @@ defmodule K8s.Client.Mint.HTTPAdapter do
   end
 
   @impl true
+  def handle_cast({:cancel, request_ref}, state) do
+    case pop_in(state.requests[request_ref]) do
+      {nil, state} ->
+        {:noreply, state}
+
+      {%Request{} = request, %{conn: %Mint.HTTP2{}} = state} ->
+        Process.demonitor(request.caller_ref, [:flush])
+        {:ok, conn} = Mint.HTTP2.cancel_request(state.conn, request_ref)
+        close_if_drained(struct!(state, conn: conn))
+
+      {%Request{}, state} ->
+        {:stop, :normal, state}
+    end
+  end
+
+  def handle_cast(:drain, state) do
+    close_if_drained(struct!(state, draining?: true))
+  end
+
   def handle_cast({:websocket_send, request_ref, data}, state) do
     request = state.requests[request_ref]
 
@@ -260,6 +330,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
       when Mint.HTTP.is_connection_message(conn, message) do
     with {:ok, conn, responses} <- Mint.WebSocket.stream(state.conn, message),
          {:ok, state} <- stream_pending_request_bodies(struct!(state, conn: conn)) do
+      {state, responses} = take_pongs(state, responses)
       process_responses_or_frames(state, responses)
     else
       {:error, conn, %Mint.TransportError{reason: :closed}, []} ->
@@ -276,7 +347,7 @@ defmodule K8s.Client.Mint.HTTPAdapter do
           library: :k8s
         )
 
-        struct!(state, conn: conn)
+        {:noreply, struct!(state, conn: conn)}
 
       {:error, conn, error, responses} ->
         Logger.warning(
@@ -287,9 +358,8 @@ defmodule K8s.Client.Mint.HTTPAdapter do
           library: :k8s
         )
 
-        state
-        |> struct!(conn: conn)
-        |> process_responses_or_frames(responses)
+        {state, responses} = take_pongs(struct!(state, conn: conn), responses)
+        process_responses_or_frames(state, responses)
     end
   end
 
@@ -322,17 +392,19 @@ defmodule K8s.Client.Mint.HTTPAdapter do
         {:stop, :normal, state}
 
       state ->
-        {:noreply, state}
+        close_if_drained(state)
     end
   end
 
   # This is called regularly to check whether the connection is still open. If
   # it's not open, and all buffers are emptied, this process is considered
-  # garbage and is stopped.
+  # garbage and is stopped. An open `HTTP/2` connection is sent a ping: a
+  # connection can die without the socket being closed, and only a missing
+  # reply shows it.
   def handle_info(:healthcheck, state) do
     if Mint.HTTP.open?(state.conn, :read) or any_non_empty_buffers?(state) do
-      Process.send_after(self(), :healthcheck, @healthcheck_freq * 1000)
-      {:noreply, state}
+      schedule_healthcheck()
+      ping(state)
     else
       Logger.warning(
         log_prefix("Connection closed for reading and writing - stopping this process."),
@@ -342,6 +414,21 @@ defmodule K8s.Client.Mint.HTTPAdapter do
       {:stop, {:shutdown, :closed}, state}
     end
   end
+
+  def handle_info({:ping_timeout, ping}, %__MODULE__{ping: ping} = state) do
+    Logger.warning(
+      log_prefix(
+        "No reply to a ping within #{K8s.default_ping_timeout()}ms. " <>
+          "The connection is considered dead - stopping this process."
+      ),
+      library: :k8s
+    )
+
+    {:stop, {:shutdown, :ping_timeout}, state}
+  end
+
+  # The ping was answered in time.
+  def handle_info({:ping_timeout, _answered}, state), do: {:noreply, state}
 
   @impl true
   def terminate(reason, state) do
@@ -367,6 +454,42 @@ defmodule K8s.Client.Mint.HTTPAdapter do
     )
 
     :ok
+  end
+
+  @spec schedule_healthcheck() :: reference()
+  defp schedule_healthcheck do
+    interval = K8s.default_ping_interval() || @healthcheck_freq * 1_000
+    Process.send_after(self(), :healthcheck, interval)
+  end
+
+  # Sends a ping unless pings are switched off, one is still unanswered or
+  # the connection cannot be written to (`HTTP/1`, or a `HTTP/2` connection
+  # the server is closing).
+  @spec ping(t()) :: {:noreply, t()} | {:stop, {:shutdown, :closed}, t()}
+  defp ping(%__MODULE__{conn: %Mint.HTTP2{} = conn, ping: nil} = state) do
+    if K8s.default_ping_interval() && Mint.HTTP.open?(conn, :write) do
+      case Mint.HTTP2.ping(conn) do
+        {:ok, conn, ping} ->
+          Process.send_after(self(), {:ping_timeout, ping}, K8s.default_ping_timeout())
+          {:noreply, struct!(state, conn: conn, ping: ping)}
+
+        {:error, conn, _error} ->
+          shutdown_if_closed(struct!(state, conn: conn))
+      end
+    else
+      {:noreply, state}
+    end
+  end
+
+  defp ping(state), do: {:noreply, state}
+
+  # Ping replies belong to the connection, not to a request.
+  @spec take_pongs(t(), [Mint.Types.response()]) :: {t(), [Mint.Types.response()]}
+  defp take_pongs(state, responses) do
+    {pongs, responses} = Enum.split_with(responses, &match?({:pong, _ref}, &1))
+    answered? = Enum.any?(pongs, &(elem(&1, 1) == state.ping))
+
+    {if(answered?, do: struct!(state, ping: nil), else: state), responses}
   end
 
   @spec stream_pending_request_bodies(t()) ::
@@ -415,7 +538,8 @@ defmodule K8s.Client.Mint.HTTPAdapter do
     process_responses(state, responses)
   end
 
-  @spec process_frames(t(), reference(), list(Mint.WebSocket.frame())) :: {:noreply, t()}
+  @spec process_frames(t(), reference(), list(Mint.WebSocket.frame())) ::
+          {:noreply, t()} | {:stop, :normal, t()}
   defp process_frames(state, request_ref, frames) do
     state =
       frames
@@ -430,14 +554,16 @@ defmodule K8s.Client.Mint.HTTPAdapter do
         state
       end)
 
-    {:noreply, state}
+    close_if_drained(state)
   end
 
-  @spec process_responses(t(), [Mint.Types.response()]) :: {:noreply, t()}
+  @spec process_responses(t(), [Mint.Types.response()]) ::
+          {:noreply, t()} | {:stop, :normal, t()}
   defp process_responses(state, responses) do
     state =
       responses
       |> Enum.map(&Request.map_response/1)
+      |> Enum.flat_map(&end_on_error(state, &1))
       |> Enum.reduce(state, fn {mapped_response, request_ref}, state ->
         {_, state} =
           get_and_update_in(
@@ -448,13 +574,42 @@ defmodule K8s.Client.Mint.HTTPAdapter do
         state
       end)
 
-    {:noreply, state}
+    close_if_drained(state)
   end
 
-  @spec shutdown_if_closed(t()) :: {:noreply, t()} | {:stop, {:shutdown, :closed}, t()}
+  # An error is the last thing the server says about a HTTP request: no
+  # `:done` follows it. Without one the caller would wait for a next part
+  # that never comes.
+  @spec end_on_error(t(), {term(), reference()}) :: [{term(), reference()}]
+  defp end_on_error(state, {{:error, _error}, request_ref} = response) do
+    case state.requests[request_ref] do
+      %Request{websocket: nil} -> [response, {:done, request_ref}]
+      _websocket_or_gone -> [response]
+    end
+  end
+
+  defp end_on_error(_state, response), do: [response]
+
+  # A connection that was stood down closes itself once it carries no
+  # requests. It is given no new ones, so nothing else would close it but the
+  # server, in its own time.
+  @spec close_if_drained(t()) :: {:noreply, t()} | {:stop, :normal, t()}
+  defp close_if_drained(%__MODULE__{draining?: true, requests: requests} = state)
+       when map_size(requests) == 0 do
+    Logger.debug(log_prefix("Connection was stood down and carries no requests - closing it."),
+      library: :k8s
+    )
+
+    {:stop, :normal, state}
+  end
+
+  defp close_if_drained(state), do: {:noreply, state}
+
+  @spec shutdown_if_closed(t()) ::
+          {:noreply, t()} | {:stop, :normal | {:shutdown, :closed}, t()}
   defp shutdown_if_closed(state) do
     if Mint.HTTP.open?(state.conn, :read) or any_non_empty_buffers?(state) do
-      {:noreply, state}
+      close_if_drained(state)
     else
       Logger.warning(
         log_prefix("Connection closed for reading and writing - stopping this process."),

@@ -54,6 +54,7 @@ defmodule K8s.MixProject do
       {:dialyxir, "~> 1.0", only: [:test, :dev], runtime: false},
       {:ex_doc, "~> 0.27", only: :dev, runtime: false},
       {:excoveralls, "~> 0.14", only: [:test]},
+      {:bandit, "~> 1.0", only: [:test]},
       {:mix_test_watch, "~> 1.1", only: :dev, runtime: false}
     ]
   end
