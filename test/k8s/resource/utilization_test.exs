@@ -19,6 +19,10 @@ defmodule K8s.Resource.UtilizationTest do
       assert U.cpu("900000n") == 0.0009
     end
 
+    test "parses microcpu values" do
+      assert U.cpu("250u") == 0.00025
+    end
+
     test "parses decimal values" do
       assert U.cpu("1.5") == 1.5
     end
