@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- ### Added | Changed | Deprecated | Removed | Fixed | Security -->
 
+### Fixed
+
+- `K8s.Resource.Utilization.cpu` ignored the micro (`u`) suffix, e.g. `"250u"` returned `250` instead of `0.00025`.
+
 <!--------------------- Don't add new entries after this line --------------------->
 
 ## [2.8.0] - 2025-10-11
