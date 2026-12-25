@@ -28,6 +28,12 @@ defmodule K8s.Version do
       iex> K8s.Version.recommended(["v1alpha1", "v1alpha2", "v1beta1"])
       "v1beta1"
 
+      iex> K8s.Version.recommended(["v2beta1", "v1beta2"])
+      "v2beta1"
+
+      iex> K8s.Version.recommended(["v2alpha1", "v1alpha2"])
+      "v2alpha1"
+
   """
   @spec recommended(list(binary)) :: binary
   def recommended(versions) do
@@ -65,7 +71,8 @@ defmodule K8s.Version do
 
   # Guard here catches case where minor is the same and major is greater.
   # If using >= it will get a flakey result when everything is the same except patch level
-  defp compare(%Version{minor: m, major: a}, %Version{minor: m, major: b}) when a > b, do: true
+  defp compare(%Version{minor: m, major: a}, %Version{minor: m, major: b}) when a != b,
+    do: a > b
 
   defp compare(%Version{patch: a}, %Version{patch: b}), do: a >= b
   defp compare(_, _), do: false
