@@ -39,4 +39,10 @@ defmodule K8s.Resource.UtilizationTest do
       assert_raise MatchError, fn -> U.cpu("no match of right hand side value: :error") end
     end
   end
+
+  describe "memory/1" do
+    test "parses milli values" do
+      assert U.memory("1500m") == 1.5
+    end
+  end
 end
