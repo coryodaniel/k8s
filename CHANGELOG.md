@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- ### Added | Changed | Deprecated | Removed | Fixed | Security -->
 
+### Fixed
+
+- `K8s.Version.sort` and `K8s.Version.recommended` ordered pre-release versions with different majors by input order, e.g. `recommended(["v2beta1", "v1beta2"])` returned `"v1beta2"`.
+
 <!--------------------- Don't add new entries after this line --------------------->
 
 ## [2.8.0] - 2025-10-11
