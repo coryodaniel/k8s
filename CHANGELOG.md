@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 <!-- ### Added | Changed | Deprecated | Removed | Fixed | Security -->
 
+### Fixed
+
+- `K8s.Resource.Utilization.memory` parsed the milli (`m`) suffix as mega, e.g. `"1500m"` returned `1500000000` instead of `1.5`.
+
 <!--------------------- Don't add new entries after this line --------------------->
 
 ## [2.8.0] - 2025-10-11

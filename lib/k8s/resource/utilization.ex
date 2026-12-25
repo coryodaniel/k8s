@@ -14,7 +14,6 @@ defmodule K8s.Resource.Utilization do
   @decimal_multipliers %{
     "" => 1,
     "k" => 1000,
-    "m" => 1_000_000,
     "M" => 1_000_000,
     "G" => 1_000_000_000,
     "T" => 1_000_000_000_000,
@@ -106,6 +105,9 @@ defmodule K8s.Resource.Utilization do
     multiplier = @binary_multipliers[maybe_multiplier] || @decimal_multipliers[maybe_multiplier]
 
     case multiplier do
+      nil when maybe_multiplier == "m" ->
+        value / 1000
+
       nil ->
         value
 
